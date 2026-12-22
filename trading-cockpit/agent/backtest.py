@@ -9,8 +9,8 @@ from datetime import datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
 from .ai_reviewer import AIReviewer
-from .broker import PaperBroker, Trade
-from .config import Config
+from .broker import PaperBroker, Trade, needs_rate
+from .config import CONVERSION, Config
 from .data import Candle
 from .engine import TradingEngine
 from .strategy import min_bars
@@ -82,7 +82,14 @@ def run_backtest(cfg: Config, data: Dict[str, List[Candle]],
     index: Dict[str, Dict[int, int]] = {n: {c.ts: i for i, c in enumerate(cs)} for n, cs in data.items()}
     all_ts = sorted({c.ts for cs in data.values() for c in cs})
     curve: List[Tuple[int, float]] = []
+    # Umrechnungskurse (z.B. USD/JPY für GBP/JPY) stehen unter ihrem Paarnamen mit in `data`
+    conv = {s.quote: CONVERSION[s.quote].name for s in cfg.symbols
+            if needs_rate(s, cfg.risk.account_currency) and s.quote in CONVERSION}
     for ts in all_ts:
+        for ccy, name in conv.items():
+            i = index.get(name, {}).get(ts)
+            if i is not None:
+                broker.state.fx_rates[ccy] = data[name][i].close
         for sym in cfg.symbols:
             i = index.get(sym.name, {}).get(ts)
             if i is None or i < warmup:

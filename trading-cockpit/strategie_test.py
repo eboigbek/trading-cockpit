@@ -32,6 +32,7 @@ from typing import Dict, List
 import requests
 
 from agent.backtest import run_backtest
+from agent.broker import needs_rate
 from agent.config import Config, load_config
 from agent.data import HEADERS, Candle, synthetic_series
 from agent.gate import t_stat
@@ -110,6 +111,13 @@ def fetch_yahoo(ticker: str, interval: str, rng: str) -> List[Candle]:
             continue
         out.append(Candle(int(ts), float(o), float(max(h, o, c)), float(min(l, o, c)), float(c)))
     return out[:-1]
+
+
+def fix_daily_closes(candles: List[Candle]) -> List[Candle]:
+    """Yahoos Tagesschluss ist bei Devisen seit etwa 2011 praktisch der Kurs vom Tagesbeginn (geprüft am
+    22.12.2026 gegen Stundenkurse). Der echte Schluss ist die Eröffnung des nächsten Handelstags."""
+    return [Candle(a.ts, a.open, max(a.high, b.open), min(a.low, b.open), b.open)
+            for a, b in zip(candles, candles[1:])]
 
 
 def candidates(intraday: bool = True) -> List[Dict]:
@@ -237,7 +245,7 @@ def write_md(path: str, out: Dict) -> None:
          f"{out['min_t']} (95 % Sicherheit, geteilt durch {len(out['results'])} Zeitrahmen).",
          f"- Mindestmenge: {PASS_MIN_TRADES} Trades im Prüf-Teil, Profit-Faktor mind. {PASS_MIN_PF}.",
          "- Gleiche Schutzregeln wie im Bot: Handelszeiten, Schließen vor dem Wochenende, Sperrzeiten um "
-         "Fed-Entscheide und US-Arbeitsmarkt (im Rückblick Näherung), höchstens eine Position je Dollar-Richtung.",
+         "Fed-Entscheide und US-Arbeitsmarkt (im Rückblick Näherung), höchstens eine Position je Währungsrichtung.",
          "- Grenzen: Yahoo-Kurse sind Richtkurse mit einzelnen Ausreißern; echte Spreads schwanken. "
          "Ein bestandener Test ist ein Kandidat für den Spielgeld-Lauf, kein Beweis.", ""]
     for r in out["results"]:
@@ -268,6 +276,8 @@ def main() -> None:
     ap.add_argument("--timeframes", default="1d,1h,15m")
     args = ap.parse_args()
     base = load_config()
+    # Paare ohne Dollar (GBP/JPY) bleiben draußen: hier fehlt der Umrechnungskurs
+    base.symbols = [s for s in base.symbols if not needs_rate(s, base.risk.account_currency)]
     os.makedirs("data", exist_ok=True)
     results = []
     tfs = args.timeframes.split(",")
@@ -281,6 +291,8 @@ def main() -> None:
                 data[s.name] = synthetic_series(s.name, 3000, spec["minutes"], seed=5)
             else:
                 data[s.name] = fetch_prices(s.yahoo, spec["interval"], spec["range"])
+                if tf == "1d" and s.yahoo.endswith("=X"):
+                    data[s.name] = fix_daily_closes(data[s.name])
             print(f"{tf} {s.name}: {len(data[s.name])} Kerzen", flush=True)
         results.append(run_timeframe(base, tf, data, events, min_t))
     out = {"generated": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),

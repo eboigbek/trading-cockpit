@@ -12,14 +12,14 @@ from typing import Callable, Dict, List, Optional
 
 from . import export, vault
 from .ai_reviewer import AIReviewer
-from .broker import PaperBroker
-from .config import Config, SymbolConfig
+from .broker import PaperBroker, needs_rate
+from .config import CONVERSION, Config, SymbolConfig
 from .control import load_control
-from .data import Candle, SyntheticFeed, fetch_candles
+from .data import Candle, SyntheticFeed, fetch_candles, fetch_forming
 from .engine import TradingEngine
 from .gate import progress
 from .montecarlo import describe
-from .session import in_market, is_fx
+from .session import fx_open, in_market, is_fx
 
 log = logging.getLogger("agent.live")
 
@@ -50,17 +50,20 @@ def p6(x: float) -> str:
 
 class LiveAgent:
     def __init__(self, cfg: Config, fetcher: Optional[Callable[[SymbolConfig, int], List[Candle]]] = None,
-                 reviewer: Optional[AIReviewer] = None, clock: Optional[Callable[[], int]] = None):
+                 reviewer: Optional[AIReviewer] = None, clock: Optional[Callable[[], int]] = None,
+                 forming_fetcher: Optional[Callable[[SymbolConfig, int], Candle]] = None):
         self.cfg = cfg
         self.broker = PaperBroker(cfg)
         self.reviewer = reviewer if reviewer is not None else AIReviewer(cfg.ai)
         self.engine = TradingEngine(cfg, self.broker, self.reviewer)
         self.clock = clock or (lambda: int(time.time()))
         self.feed: Optional[SyntheticFeed] = None
+        self.fetch_forming = forming_fetcher or (fetch_forming if fetcher is None else None)
         if fetcher is not None:
             self.fetch = fetcher
         elif cfg.data_source == "synthetic":
-            self.feed = SyntheticFeed([s.name for s in cfg.symbols], cfg.interval_min)
+            self.feed = SyntheticFeed([s.name for s in cfg.symbols] + [c.name for c in self._conversions()],
+                                      cfg.interval_min)
             self.fetch = self.feed.fetch
         else:
             self.fetch = lambda sym, iv: fetch_candles(sym, iv, cfg.data_source)
@@ -73,6 +76,46 @@ class LiveAgent:
             if text:
                 self.broker.event(ts, kind, text)
                 log.info(text)
+
+    def _conversions(self) -> List[SymbolConfig]:
+        """Paare, die nur zum Umrechnen in die Kontowährung gebraucht werden (USD/JPY für GBP/JPY)."""
+        ccys = {s.quote for s in self.cfg.symbols if needs_rate(s, self.cfg.risk.account_currency)}
+        return [CONVERSION[c] for c in sorted(ccys) if c in CONVERSION]
+
+    def _load_rates(self, now: int) -> Dict[str, List[Candle]]:
+        """Kurse der Umrechnungspaare. Fehlen sie, gilt der letzte bekannte Kurs weiter."""
+        st, out = self.broker.state, {}
+        for conv in self._conversions():
+            try:
+                out[conv.quote] = self.fetch(conv, self.cfg.interval_min)
+                self._once(f"data:{conv.name}", "ok", now, "info", f"{conv.name}: Umrechnungskurs wieder verfügbar"
+                           if f"data:{conv.name}" in st.flags else "")
+            except Exception as e:
+                log.error("%s: Umrechnungskurs nicht verfügbar – %s", conv.name, e)
+                self._once(f"data:{conv.name}", "err", now, "warn", f"{conv.name}: Umrechnungskurs nicht verfügbar")
+        return out
+
+    def _set_rate(self, sym: SymbolConfig, rates: Dict[str, List[Candle]], ts: int) -> None:
+        """Umrechnungskurs auf den Stand der Kerze `ts` setzen."""
+        if needs_rate(sym, self.cfg.risk.account_currency):
+            past = [c.close for c in rates.get(sym.quote, []) if c.ts <= ts]
+            if past:
+                self.broker.state.fx_rates[sym.quote] = past[-1]
+
+    def _forming(self, sym: SymbolConfig, bar: Candle, now: int) -> Optional[Candle]:
+        """Laufende Kerze für den Nachzügler-Einstieg, oder None: ausgeschaltet, keine Tageskerzen,
+        Markt zu, Quelle nicht erreichbar oder die laufende Kerze folgt nicht direkt auf das Signal."""
+        iv = self.cfg.interval_min
+        if self.cfg.risk.late_entry_max_atr <= 0 or iv < 1440 or self.fetch_forming is None:
+            return None
+        if is_fx(sym) and not fx_open(now, self.cfg.hours):
+            return None
+        try:
+            c = self.fetch_forming(sym, iv)
+        except Exception as e:  # Netz, Format, Rate-Limit: dann wie bisher nur protokollieren
+            log.warning("%s: aktueller Kurs nicht verfügbar – %s", sym.name, e)
+            return None
+        return c if c.ts == bar.ts + iv * 60 else None
 
     def cycle(self) -> int:
         """Ein Durchlauf über alle Symbole. Gibt die Anzahl verarbeiteter neuer Kerzen zurück."""
@@ -91,6 +134,7 @@ class LiveAgent:
 
         processed = 0
         markets: Dict[str, List[Candle]] = {}
+        rates = self._load_rates(now)
         for sym in self.cfg.symbols:
             try:
                 candles = self.fetch(sym, self.cfg.interval_min)
@@ -105,6 +149,7 @@ class LiveAgent:
             if not candles:
                 continue
             markets[sym.name] = candles
+            self._set_rate(sym, rates, candles[-1].ts)
             last = st.last_bar_ts.get(sym.name)
             if last is None:
                 # Erster Start: Historie nur als Aufwärmphase, keine Trades auf alten Kerzen
@@ -116,19 +161,25 @@ class LiveAgent:
             new_idx = [i for i, c in enumerate(candles) if c.ts > last]
             for n, i in enumerate(new_idx):
                 newest = n == len(new_idx) - 1
+                self._set_rate(sym, rates, candles[i].ts)
                 # Wie lange ist der Kerzenschluss her? Zu spät = Signal nur noch protokollieren.
                 age_min = (now - candles[i].ts - self.cfg.interval_min * 60) // 60
                 limit = max(self.cfg.risk.max_signal_age_min, self.cfg.interval_min // 10)
                 stale = (f"Lauf kam {age_min} min nach Kerzenschluss (erlaubt: {limit}) – der Kurs wäre "
                          f"nicht mehr zu bekommen") if newest and not ctl.stop and age_min > limit and not self.feed else ""
+                forming = self._forming(sym, candles[i], now) if stale else None
                 res = self.engine.on_bar(sym, candles[: i + 1], allow_entry=newest and not ctl.stop and not stale,
-                                         stale_reason=stale)
+                                         stale_reason=stale, forming=forming, now=now)
                 processed += 1
                 self._report(sym, candles[i], res)
             if new_idx:
                 st.last_bar_ts[sym.name] = candles[new_idx[-1]].ts
             else:
-                self.broker.mark(sym, candles[-1].close)
+                # Nach einem Nachzügler-Einstieg ist der letzte Schlusskurs älter als der Einstieg:
+                # bis zur nächsten Kerze beim Einstiegskurs bleiben, sonst entsteht ein Scheinergebnis.
+                pos = st.positions.get(sym.name)
+                if not pos or pos.opened_ts != candles[-1].ts:
+                    self.broker.mark(sym, candles[-1].close)
 
         if ctl.stop:
             for name in list(st.positions):
@@ -153,6 +204,8 @@ class LiveAgent:
         data = export.build(self.cfg, self.broker, now, markets, self.reviewer.active,
                             self.reviewer.model_name, ctl.mode, ctl.stop, mode_note, prev,
                             self.engine.events)
+        if prev and prev.get("index_account"):      # zweites Konto: letzten Stand behalten (siehe run.py)
+            data["index_account"] = prev["index_account"]
         export.write(self.cfg.cockpit_file, data)
         self.broker.save()
         return processed

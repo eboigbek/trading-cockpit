@@ -8,7 +8,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from agent.ai_reviewer import AIReviewer, Review  # noqa: E402
 from agent.backtest import run_backtest  # noqa: E402
 from agent.broker import PaperBroker  # noqa: E402
-from agent.config import LEGACY_SYMBOLS, AIConfig, Config  # noqa: E402
+from agent import data as data_mod  # noqa: E402
+from agent.config import DEFAULT_SYMBOLS, LEGACY_SYMBOLS, AIConfig, Config  # noqa: E402
 from agent.data import Candle, synthetic_series  # noqa: E402
 from agent.engine import TradingEngine, cost_r  # noqa: E402
 from datetime import datetime, timezone  # noqa: E402
@@ -398,6 +399,94 @@ class TestControlAndExport(unittest.TestCase):
         self.assertEqual(sum("gesperrt" in e["text"] for e in a.broker.state.events), 1)
 
 
+
+class TestLateEntry(unittest.TestCase):
+    """Nachzügler-Einstieg: zu später Lauf auf Tageskerzen, Einstieg zum aktuellen Kurs."""
+
+    def setUp(self):
+        self.cfg = cfg_guards()
+        self.cfg.interval_min = 1440
+        self.cfg.risk.late_entry_max_atr = 0.5
+        self.cfg.risk.max_signal_age_min = 20
+        self.cfg.symbols = [self.cfg.symbol("EUR/USD")]
+        self.eur = self.cfg.symbols[0]
+        # Mo–Fr-Kerzen; die letzte ist Dienstag, 10.11.2026
+        days = [utc(2026, 11, 10) - i * 86400 for i in range(300)][::-1]
+        days = [d for d in days if datetime.fromtimestamp(d, tz=timezone.utc).weekday() < 5]
+        self.bars = [Candle(d, 1.1, 1.105, 1.095, 1.1) for d in days]
+        self.close_ts = self.bars[-1].ts + 86400
+        self.addCleanup(forced_signal("long"))
+        import agent.engine as e
+        plain = e.generate_signal
+
+        def with_atr(name, c, scfg):
+            sig = plain(name, c, scfg)
+            sig.indicators["atr"] = 0.007
+            return sig
+        e.generate_signal = with_atr
+
+    def forming(self, close, low=None, high=None):
+        return Candle(self.close_ts, 1.1, high or max(1.1, close), low or min(1.1, close), close)
+
+    def agent(self, forming, hours=9):
+        if os.path.exists(self.cfg.state_file):
+            os.remove(self.cfg.state_file)
+        a = LiveAgent(self.cfg, fetcher=lambda s, iv: self.bars[: self.n], forming_fetcher=lambda s, iv: forming,
+                      clock=lambda: self.close_ts + hours * 3600)
+        self.n = len(self.bars) - 1
+        a.cycle()
+        self.n = len(self.bars)
+        a.cycle()
+        return a
+
+    def signal(self):
+        import agent.engine as e
+        return e.generate_signal("EUR/USD", self.bars, self.cfg.strategy)
+
+    def test_enters_at_current_price_with_same_distances(self):
+        sig = self.signal()
+        price = sig.price + 0.2 * sig.indicators["atr"]
+        a = self.agent(self.forming(price))
+        p = a.broker.state.positions["EUR/USD"]
+        self.assertAlmostEqual(p.entry, price * (1 + self.cfg.risk.slippage_pct / 100), places=9)
+        self.assertAlmostEqual(price - p.stop, sig.price - sig.stop, places=9)
+        self.assertAlmostEqual(p.take_profit - price, sig.take_profit - sig.price, places=9)
+        self.assertEqual(a.broker.state.late_skipped, 0)
+        a.cycle()                                    # weiterer Lauf am selben Tag: kein Scheinergebnis
+        self.assertAlmostEqual(a.broker.state.last_prices["EUR/USD"], price, places=9)
+
+    def test_skips_when_price_ran_away_or_range_touched_levels(self):
+        sig = self.signal()
+        atr = sig.indicators["atr"]
+        for f in (self.forming(sig.price + 0.6 * atr), self.forming(sig.price - 0.6 * atr),
+                  self.forming(sig.price, low=sig.stop - 0.0001),
+                  self.forming(sig.price, high=sig.take_profit + 0.0001)):
+            a = self.agent(f)
+            self.assertEqual((len(a.broker.state.positions), a.broker.state.late_skipped), (0, 1))
+
+    def test_off_wrong_candle_and_source_error_keep_old_behaviour(self):
+        ok = self.forming(self.signal().price)
+        wrong = Candle(self.close_ts + 86400, 1.1, 1.1, 1.1, 1.1)
+        self.assertEqual(len(self.agent(ok).broker.state.positions), 1)
+        self.assertEqual(len(self.agent(wrong).broker.state.positions), 0)
+        a = LiveAgent(self.cfg, fetcher=lambda s, iv: self.bars, forming_fetcher=mock.Mock(side_effect=OSError("Netz")))
+        self.assertIsNone(a._forming(self.eur, self.bars[-1], self.close_ts + 3600))
+        self.cfg.risk.late_entry_max_atr = 0.0
+        self.assertEqual(len(self.agent(ok).broker.state.positions), 0)
+
+    def test_no_late_entry_on_closed_market(self):
+        a = LiveAgent(self.cfg, fetcher=lambda s, iv: self.bars, forming_fetcher=lambda s, iv: self.forming(1.1))
+        sat = Candle(utc(2026, 11, 13), 1.1, 1.1, 1.1, 1.1)
+        self.assertIsNone(a._forming(self.eur, sat, utc(2026, 11, 14, 9)))
+
+    def test_event_blackout_uses_real_entry_time(self):
+        now = self.close_ts + 9 * 3600
+        eng = TradingEngine(self.cfg, PaperBroker(self.cfg, persist=False))
+        eng.events = [Event(now + 600, "Test-Termin", [])]
+        r = eng.on_bar(self.eur, self.bars, allow_entry=False, stale_reason="zu spät",
+                       forming=self.forming(self.signal().price), now=now)
+        self.assertEqual((r.opened, r.skip_kind), (False, "news"))
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -611,6 +700,86 @@ def forced_signal(side="long"):
 def hourly(start_ts, n, price=1.1):
     return [Candle(start_ts + i * 3600, price, price * 1.0005, price * 0.9995, price * (1 + 0.0001 * (i % 3)))
             for i in range(n)]
+
+
+class TestGbpJpy(unittest.TestCase):
+    def setUp(self):
+        self.cfg = cfg_guards()
+        self.cfg.symbols = list(DEFAULT_SYMBOLS)
+        self.gj = self.cfg.symbol("GBP/JPY")
+        self.b = PaperBroker(self.cfg, persist=False)
+        self.rm = RiskManager(self.cfg, self.b)
+
+    def test_size_and_pnl_in_dollar(self):
+        self.assertFalse(self.rm.size(self.gj, 200.0, 198.0, "long").allowed)      # ohne USD/JPY kein Einstieg
+        self.b.state.fx_rates["JPY"] = 160.0
+        d = self.rm.size(self.gj, 200.0, 198.0, "long")
+        self.assertAlmostEqual(d.units * 2.0 / 160.0, 100.0, places=6)             # 1 % von 10.000 $
+        self.b.open(self.gj, "long", d.units, 200.0, 198.0, 204.0, 0)
+        self.b.state.fx_rates["JPY"] = 150.0                                       # Yen ändert sich bis zum Ausstieg
+        t = self.b.close(self.gj, 204.0, 1, "take_profit")
+        self.assertAlmostEqual(t.gross_pnl, (t.exit - t.entry) * d.units / 150.0, places=5)
+        self.assertAlmostEqual(self.b.state.cash, 10_000 + t.pnl, places=4)        # Konto und Trade stimmen überein
+
+    def test_leverage_cap_in_dollar(self):
+        self.b.state.fx_rates["JPY"] = 160.0
+        d = self.rm.size(self.gj, 200.0, 199.99, "long")
+        self.assertAlmostEqual(d.units * 200.0 / 160.0, 100_000, places=3)         # höchstens 10x Konto
+
+    def test_shared_pound_counts_as_cluster(self):
+        self.b.state.fx_rates["JPY"] = 160.0
+        self.b.open(self.cfg.symbol("GBP/USD"), "long", 1000, 1.3, 1.29, 1.32, 0)
+        self.assertFalse(self.rm.size(self.gj, 200, 198, "long").allowed)
+        self.assertTrue(self.rm.size(self.gj, 200, 202, "short").allowed)
+
+    def test_rate_survives_restart(self):
+        cfg = cfg_tmp()
+        b = PaperBroker(cfg)
+        b.state.fx_rates["JPY"] = 160.0
+        b.save()
+        self.assertEqual(PaperBroker(cfg).state.fx_rates, {"JPY": 160.0})
+
+    def test_live_sets_rate_of_the_candle(self):
+        cfg = self.cfg
+        t0 = utc(2026, 12, 14, 0)
+        n = {"v": 1}
+
+        def fetch(sym, iv):
+            if sym.name == "EUR/USD" or sym.name == "GBP/USD":
+                raise RuntimeError("aus")
+            p = 160.0 if sym.name == "USD/JPY" else 200.0
+            return [Candle(t0 + i * 86400, p + i, p + i + 1, p + i - 1, p + i) for i in range(n["v"])]
+        cfg.interval_min = 1440
+        a = LiveAgent(cfg, fetcher=fetch, clock=lambda: t0 + n["v"] * 86400 + 60)
+        a.cycle()
+        self.assertEqual(a.broker.state.fx_rates["JPY"], 160.0)
+        n["v"] = 3
+        a.cycle()
+        self.assertEqual(a.broker.state.fx_rates["JPY"], 162.0)
+        self.assertEqual(a.broker.state.last_bar_ts["GBP/JPY"], t0 + 2 * 86400)
+
+
+class TestYahooDays(unittest.TestCase):
+    def setUp(self):
+        self.real = (data_mod._yahoo_rows, data_mod.time.time)
+        self.t0 = utc(2026, 12, 14, 0)
+        self.bars = [Candle(self.t0 + h * 3600, 200 + h, 201 + h, 199 + h, 200.5 + h) for h in range(30)]
+        data_mod._yahoo_rows = lambda sym, iv, rng: list(self.bars)
+
+    def tearDown(self):
+        data_mod._yahoo_rows, data_mod.time.time = self.real
+
+    def test_days_from_hours_and_running_day(self):
+        gj = [s for s in DEFAULT_SYMBOLS if s.name == "GBP/JPY"][0]
+        data_mod.time.time = lambda: self.t0 + 30 * 3600
+        days = data_mod.fetch_yahoo(gj, 1440)
+        self.assertEqual([(d.ts, d.open, d.high, d.low, d.close) for d in days],
+                         [(self.t0, 200, 224, 199, 223.5)])                        # nur der fertige Tag
+        f = data_mod.fetch_forming(gj, 1440)
+        self.assertEqual((f.ts, f.open, f.close), (self.t0 + 86400, 224, 229.5))
+        data_mod.time.time = lambda: self.t0 + 60 * 3600                           # Kurse hängen: nichts Laufendes
+        with self.assertRaises(data_mod.DataError):
+            data_mod.fetch_forming(gj, 1440)
 
 
 class TestGuards(unittest.TestCase):

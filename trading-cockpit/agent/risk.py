@@ -2,9 +2,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Optional
+from typing import Dict, Optional
 
-from .broker import PaperBroker, to_account, utc_day
+from .broker import PaperBroker, needs_rate, utc_day
 from .config import Config, SymbolConfig
 
 
@@ -51,13 +51,10 @@ class RiskManager:
         return lim > 0 and bool(st.flags.get("brake"))
 
     @staticmethod
-    def usd_direction(sym: SymbolConfig, side: str) -> Optional[str]:
-        """'long' = setzt auf einen stärkeren Dollar, 'short' = auf einen schwächeren."""
-        if sym.quote == "USD":
-            return "short" if side == "long" else "long"
-        if sym.base == "USD":
-            return side
-        return None
+    def currency_bets(sym: SymbolConfig, side: str) -> Dict[str, str]:
+        """Worauf eine Position setzt, je Währung: 'long' = wird stärker, 'short' = wird schwächer."""
+        other = "short" if side == "long" else "long"
+        return {sym.base: side, sym.quote: other}
 
     def size(self, sym: SymbolConfig, price: float, stop: float, side: Optional[str] = None) -> RiskDecision:
         st = self.broker.state
@@ -70,13 +67,14 @@ class RiskManager:
         if self.brake_active():
             return RiskDecision(False, reason="Kontobremse aktiv – keine neuen Trades")
         lim = self.cfg.risk.max_same_direction
-        want = self.usd_direction(sym, side) if side else None
-        if lim > 0 and want:
-            same = sum(1 for p in st.positions.values()
-                       if self.usd_direction(self.cfg.symbol(p.symbol), p.side) == want)
-            if same >= lim:
-                return RiskDecision(False, reason="Klumpenrisiko: schon eine Position in dieselbe "
-                                                  "Dollar-Richtung offen")
+        if lim > 0 and side:
+            open_bets = [self.currency_bets(self.cfg.symbol(p.symbol), p.side) for p in st.positions.values()]
+            for ccy, direction in self.currency_bets(sym, side).items():
+                if sum(1 for b in open_bets if b.get(ccy) == direction) >= lim:
+                    return RiskDecision(False, reason=f"Klumpenrisiko: schon eine Position in dieselbe "
+                                                      f"{ccy}-Richtung offen")
+        if needs_rate(sym, self.cfg.risk.account_currency) and st.fx_rates.get(sym.quote, 0.0) <= 0:
+            return RiskDecision(False, reason=f"Umrechnungskurs {self.cfg.risk.account_currency}/{sym.quote} fehlt")
 
         equity = self.broker.equity()
         if equity <= 0:
@@ -87,11 +85,11 @@ class RiskManager:
 
         risk_amount = equity * self.cfg.risk.risk_per_trade_pct / 100.0
         # Verlust pro Einheit beim Stop, in Kontowährung
-        loss_per_unit = to_account(stop_dist, stop, sym, self.cfg.risk.account_currency)
+        loss_per_unit = self.broker.conv(stop_dist, stop, sym)
         units = risk_amount / loss_per_unit
 
         # Hebel-Obergrenze: Nominalwert in Kontowährung begrenzen
-        notional_per_unit = to_account(price, price, sym, self.cfg.risk.account_currency)
+        notional_per_unit = self.broker.conv(price, price, sym)
         max_units = equity * sym.max_leverage / notional_per_unit
         capped = units > max_units
         units = min(units, max_units)

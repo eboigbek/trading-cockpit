@@ -5,6 +5,7 @@ import sys
 from agent.config import load_config
 from agent import vault
 from agent.control import load_control, save_control
+from agent.index_konto import FILE as INDEX_FILE
 
 action = sys.argv[1] if len(sys.argv) > 1 else ""
 cfg = load_config()
@@ -19,7 +20,7 @@ elif action.startswith("Echtgeld"):
 elif action.startswith("Zurück"):
     ctl.mode = "paper"
 elif action.startswith("Spielgeld-Konto zurücksetzen"):
-    for p in (cfg.state_file, cfg.trades_file, cfg.cockpit_file):
+    for p in (cfg.state_file, cfg.trades_file, cfg.cockpit_file, INDEX_FILE):
         vault.remove(p)
     ctl.mode, ctl.stop = "paper", False
 else:

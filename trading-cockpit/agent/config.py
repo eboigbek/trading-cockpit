@@ -21,22 +21,36 @@ class SymbolConfig:
     yahoo: str           # Yahoo-Ticker als Fallback, z.B. "BTC-USD"
     fee_pct: float       # Kosten pro Seite (Gebühr + halber Spread) in Prozent des Nominalwerts
     max_leverage: float  # Max. Nominalwert / Kontostand für dieses Instrument
+                         # kraken="" = gibt es dort nicht, Kurse nur von Yahoo
 
 
 # Seit 06.11.2026 nur noch EUR/USD und GBP/USD:
 #  - BTC/USD raus: 0,8 % Gebühr je Seite (Kraken Pro, Taker) kosteten im Spielgeld-Lauf ~1,2 R pro
 #    Trade – kein Daytrade kann das tragen. Über config.json wieder aufnehmbar.
 #  - USD/JPY raus: Kraken-Kurse illiquide (22 von 24 Trades im Stop).
-DEFAULT_SYMBOLS: List[SymbolConfig] = [
+FX_CORE: List[SymbolConfig] = [
     SymbolConfig("EUR/USD", "EUR", "USD", "EURUSD", "EURUSD=X", fee_pct=0.006, max_leverage=10.0),
     SymbolConfig("GBP/USD", "GBP", "USD", "GBPUSD", "GBPUSD=X", fee_pct=0.008, max_leverage=10.0),
 ]
+
+# GBP/JPY seit 22.12.2026 auf Kevins Entscheidung dabei, obwohl der Rücktest leicht verliert
+# (196 Trades seit 2004, Profit-Faktor 0,88). Kraken führt das Paar nicht.
+DEFAULT_SYMBOLS: List[SymbolConfig] = [
+    *FX_CORE,
+    SymbolConfig("GBP/JPY", "GBP", "JPY", "", "GBPJPY=X", fee_pct=0.012, max_leverage=10.0),
+]
+
+# Umrechnung in die Kontowährung für Paare ohne USD: Kurswährung -> Paar USD/Kurswährung.
+# Nur zum Umrechnen, wird nicht gehandelt.
+CONVERSION: Dict[str, SymbolConfig] = {
+    "JPY": SymbolConfig("USD/JPY", "USD", "JPY", "", "JPY=X", fee_pct=0.0, max_leverage=1.0),
+}
 
 
 # Frühere Märkte (bis 01.11.2026) – nur noch für Tests und zum Wiederaufnehmen per config.json
 LEGACY_SYMBOLS: List[SymbolConfig] = [
     SymbolConfig("BTC/USD", "BTC", "USD", "XBTUSD", "BTC-USD", fee_pct=0.80, max_leverage=1.0),
-    *DEFAULT_SYMBOLS,
+    *FX_CORE,
     SymbolConfig("USD/JPY", "USD", "JPY", "USDJPY", "JPY=X", fee_pct=0.008, max_leverage=10.0),
 ]
 
@@ -84,8 +98,12 @@ class RiskConfig:
     # Kommt ein Lauf später als so viele Minuten nach Kerzenschluss, wird nicht mehr eingestiegen:
     # der Schlusskurs der Kerze wäre am echten Markt dann nicht mehr zu bekommen.
     max_signal_age_min: int = 20
-    # EUR/USD und GBP/USD laufen meist gleich. Höchstens so viele Positionen in dieselbe
-    # Dollar-Richtung gleichzeitig (Klumpenrisiko). 0 = aus.
+    # Nachzügler-Einstieg (nur Tageskerzen): Kam der Lauf zu spät, darf trotzdem eingestiegen werden,
+    # aber zum JETZT geltenden Kurs. Stop und Ziel behalten ihren Abstand. Bedingung: Der Kurs hat sich
+    # seit Kerzenschluss höchstens so viele ATR bewegt. 0 = aus (Signal nur protokollieren).
+    late_entry_max_atr: float = 0.0
+    # EUR/USD und GBP/USD laufen meist gleich, GBP/USD und GBP/JPY teilen sich das Pfund. Höchstens so
+    # viele Positionen gleichzeitig, die auf dieselbe Richtung einer Währung setzen (Klumpenrisiko). 0 = aus.
     max_same_direction: int = 1
 
 

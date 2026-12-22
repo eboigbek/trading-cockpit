@@ -1,6 +1,9 @@
 {
   "interval_min": 1440,
   "data_source": "kraken",
+  "risk": {
+    "late_entry_max_atr": 0.5
+  },
   "strategy": {
     "name": "pullback",
     "pullback_long_max": 20.0,

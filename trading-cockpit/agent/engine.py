@@ -56,11 +56,32 @@ class TradingEngine:
         self.reviewer = reviewer
         self.events = load_calendar(cfg.news.file) if cfg.news.enabled else []
 
+    def _reprice_late(self, sig: Signal, forming: Optional[Candle]) -> str:
+        """Nachzügler-Einstieg: Signal auf den aktuellen Kurs umrechnen (Stop- und Zielabstand bleiben).
+        Gibt "" zurück, wenn eingestiegen werden darf, sonst den Grund dagegen."""
+        lim, a = self.cfg.risk.late_entry_max_atr, sig.indicators.get("atr", 0.0)
+        if lim <= 0 or forming is None or a <= 0:
+            return " (nicht nachgeholt)"
+        move = forming.close - sig.price
+        if abs(move) > lim * a:
+            return f" – Kurs hat sich schon {abs(move) / a:.1f} ATR bewegt (erlaubt: {lim:g})"
+        stop, tp = sig.stop + move, sig.take_profit + move
+        # Die laufende Kerze wird später ganz geprüft. Lag ihr Hoch/Tief schon vor dem Einstieg
+        # jenseits von Stop oder Ziel, würde das fälschlich als Ausstieg zählen.
+        lo, hi = min(stop, tp), max(stop, tp)
+        if forming.low <= lo or forming.high >= hi:
+            return " – Tagesspanne hat Stop oder Ziel schon berührt"
+        sig.price, sig.stop, sig.take_profit = forming.close, stop, tp
+        sig.reason += f", Nachzügler-Einstieg {move / a:+.2f} ATR nach Kerzenschluss"
+        return ""
+
     def on_bar(self, sym: SymbolConfig, candles: List[Candle], allow_entry: bool = True,
-               stale_reason: str = "") -> BarResult:
+               stale_reason: str = "", forming: Optional[Candle] = None,
+               now: int = 0) -> BarResult:
         """`candles` = alle bisher abgeschlossenen Kerzen; die letzte ist neu.
         allow_entry=False: nur Ausstiege prüfen (z.B. beim Nachholen verpasster Kerzen).
-        stale_reason: der Lauf kam zu spät – ein Signal wird nur noch protokolliert."""
+        stale_reason: der Lauf kam zu spät – ein Signal wird nur noch protokolliert, außer
+        `forming` (die laufende Kerze) erlaubt einen Nachzügler-Einstieg zum aktuellen Kurs."""
         res = BarResult(sym.name)
         bar = candles[-1]
         st = self.broker.state
@@ -95,13 +116,17 @@ class TradingEngine:
         res.signal = sig
 
         # 2·) Lauf kam zu spät: der Kerzenschlusskurs ist nicht mehr zu bekommen
+        entry_ts = bar.ts + iv * 60
         if stale_reason:
-            st.late_skipped += 1
-            res.skip_kind, res.skipped_reason = "late", stale_reason
-            return res
+            problem = self._reprice_late(sig, forming)
+            if problem:
+                st.late_skipped += 1
+                res.skip_kind, res.skipped_reason = "late", f"{stale_reason}{problem}"
+                return res
+            entry_ts = now or entry_ts
 
         # 2··) Sperrzeit um einen angekündigten Termin
-        ev = blackout(bar.ts + iv * 60, sym.name, self.events, self.cfg.news.before_min,
+        ev = blackout(entry_ts, sym.name, self.events, self.cfg.news.before_min,
                       self.cfg.news.after_min) if self.cfg.news.enabled else None
         if ev:
             res.skip_kind, res.skipped_reason = "news", f"Sperrzeit um „{ev.name}“ – kein Einstieg"
@@ -165,6 +190,7 @@ class TradingEngine:
                 log.info("%s %s-Signal von Claude abgelehnt: %s", sym.name, sig.side, review.reason)
                 return res
 
+        # Zeitstempel bleibt der Kerzenbeginn, damit Haltedauer und Folgekerzen wie im Test zählen
         self.broker.open(sym, sig.side, decision.units, sig.price, sig.stop, sig.take_profit,
                          bar.ts, sig.reason, ai_note, mc_dict)
         res.opened = True

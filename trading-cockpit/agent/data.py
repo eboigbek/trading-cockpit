@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import random
+import time
 from dataclasses import dataclass
 from typing import Dict, List, Optional
 
@@ -51,11 +52,28 @@ def fetch_kraken(sym: SymbolConfig, interval_min: int) -> List[Candle]:
     return candles[:-1]  # letzte Kerze läuft noch
 
 
-def fetch_yahoo(sym: SymbolConfig, interval_min: int) -> List[Candle]:
+def fetch_forming(sym: SymbolConfig, interval_min: int) -> Candle:
+    """Die noch laufende Kerze: ihr Schlusskurs ist der aktuelle Kurs, Hoch und Tief gelten seit
+    Kerzenbeginn. Nur für den Nachzügler-Einstieg, nie für Signale."""
+    if not sym.kraken:
+        c = _yahoo_days(sym)[-1]
+        if c.ts + 86400 <= time.time():
+            raise DataError(f"Yahoo {sym.yahoo}: keine laufende Kerze")
+        return c
+    r = requests.get("https://api.kraken.com/0/public/OHLC",
+                     params={"pair": sym.kraken, "interval": interval_min}, headers=HEADERS, timeout=15)
+    r.raise_for_status()
+    payload = r.json()
+    if payload.get("error"):
+        raise DataError(f"Kraken {sym.kraken}: {payload['error']}")
+    result = payload["result"]
+    row = result[next(k for k in result if k != "last")][-1]
+    return Candle(int(row[0]), float(row[1]), float(row[2]), float(row[3]), float(row[4]), float(row[6]))
+
+
+def _yahoo_rows(sym: SymbolConfig, interval: str, rng: str) -> List[Candle]:
     url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym.yahoo}"
-    rng = "5d" if interval_min <= 15 else "1mo"
-    r = requests.get(url, params={"interval": f"{interval_min}m", "range": rng},
-                     headers=HEADERS, timeout=15)
+    r = requests.get(url, params={"interval": interval, "range": rng}, headers=HEADERS, timeout=30)
     r.raise_for_status()
     res = r.json()["chart"]["result"][0]
     q = res["indicators"]["quote"][0]
@@ -66,12 +84,44 @@ def fetch_yahoo(sym: SymbolConfig, interval_min: int) -> List[Candle]:
             continue
         candles.append(Candle(int(ts), float(o), float(h), float(l), float(c),
                               float(q.get("volume", [0] * (i + 1))[i] or 0)))
-    return candles[:-1]
+    return candles
+
+
+def to_days(candles: List[Candle]) -> List[Candle]:
+    """Fasst kürzere Kerzen zu Tageskerzen (00:00–24:00 UTC, wie bei Kraken) zusammen."""
+    days: List[Candle] = []
+    for c in candles:
+        ts = c.ts // 86400 * 86400
+        if days and days[-1].ts == ts:
+            d = days[-1]
+            d.high, d.low, d.close = max(d.high, c.high), min(d.low, c.low), c.close
+            d.volume += c.volume
+        else:
+            days.append(Candle(ts, c.open, c.high, c.low, c.close, c.volume))
+    return days
+
+
+def _yahoo_days(sym: SymbolConfig) -> List[Candle]:
+    # Yahoos eigene Tageskerzen taugen bei Devisen nicht: Der "Schlusskurs" ist dort praktisch der
+    # Kurs vom Tagesbeginn. Deshalb aus Stundenkerzen gerechnet (Yahoo liefert 730 Tage).
+    days = to_days(_yahoo_rows(sym, "60m", "730d"))
+    if not days:
+        raise DataError(f"Yahoo {sym.yahoo}: keine Kurse")
+    return days
+
+
+def fetch_yahoo(sym: SymbolConfig, interval_min: int) -> List[Candle]:
+    if interval_min >= 1440:
+        now = time.time()
+        return [c for c in _yahoo_days(sym) if c.ts + 86400 <= now]
+    return _yahoo_rows(sym, f"{interval_min}m", "5d" if interval_min <= 15 else "1mo")[:-1]
 
 
 def fetch_candles(sym: SymbolConfig, interval_min: int, source: str = "kraken") -> List[Candle]:
     """Holt Kerzen mit automatischem Fallback Kraken -> Yahoo."""
     order = {"kraken": [fetch_kraken, fetch_yahoo], "yahoo": [fetch_yahoo, fetch_kraken]}[source]
+    if not sym.kraken:
+        order = [fetch_yahoo]
     last_err: Optional[Exception] = None
     for fn in order:
         try:
@@ -89,8 +139,8 @@ def fetch_candles(sym: SymbolConfig, interval_min: int, source: str = "kraken") 
 # Synthetische Daten (für Tests, Backtests ohne Internet und den Demo-Modus)
 # --------------------------------------------------------------------------
 
-START_PRICES = {"BTC/USD": 65_000.0, "EUR/USD": 1.09, "GBP/USD": 1.27, "USD/JPY": 148.0}
-VOLS = {"BTC/USD": 0.0045, "EUR/USD": 0.0006, "GBP/USD": 0.0008, "USD/JPY": 0.0008}
+START_PRICES = {"BTC/USD": 65_000.0, "EUR/USD": 1.09, "GBP/USD": 1.27, "USD/JPY": 148.0, "GBP/JPY": 188.0}
+VOLS = {"BTC/USD": 0.0045, "EUR/USD": 0.0006, "GBP/USD": 0.0008, "USD/JPY": 0.0008, "GBP/JPY": 0.0009}
 
 
 def synthetic_series(name: str, n: int, interval_min: int = 15, seed: int = 42,

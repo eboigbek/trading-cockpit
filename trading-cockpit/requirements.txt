@@ -1,3 +1,4 @@
 requests>=2.28
 cryptography>=42
 numpy>=1.26
+yfinance>=0.2.60

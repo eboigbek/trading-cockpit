@@ -33,6 +33,7 @@ class Position:
     ai_note: str = ""
     mc: Dict = field(default_factory=dict)     # Time-Machine-Ergebnis beim Einstieg
     risk: float = 0.0     # riskierter Betrag bis zum Stop beim Einstieg, in Kontowährung (= 1 R)
+    entry_rate: float = 0.0   # Umrechnungskurs beim Einstieg (nur Paare ohne Kontowährung, z.B. GBP/JPY)
 
 
 @dataclass
@@ -73,15 +74,25 @@ class AccountState:
     last_mc: Dict = field(default_factory=dict)                       # letzte Simulation (fürs Cockpit)
     peak_equity: float = 0.0                                          # Höchststand des Kontos (für die Kontobremse)
     late_skipped: int = 0                                             # Signale, für die der Lauf zu spät kam
+    fx_rates: Dict[str, float] = field(default_factory=dict)          # Kurswährung je Einheit Kontowährung, z.B. JPY: 161.7
 
 
-def to_account(amount_quote: float, price: float, sym: SymbolConfig, account_ccy: str) -> float:
-    """Betrag in Kurswährung -> Kontowährung (unterstützt XXX/USD und USD/XXX)."""
+def needs_rate(sym: SymbolConfig, account_ccy: str) -> bool:
+    """Weder Basis- noch Kurswährung ist die Kontowährung (z.B. GBP/JPY im Dollar-Konto)."""
+    return account_ccy not in (sym.base, sym.quote)
+
+
+def to_account(amount_quote: float, price: float, sym: SymbolConfig, account_ccy: str,
+               rate: float = 0.0) -> float:
+    """Betrag in Kurswährung -> Kontowährung: XXX/USD, USD/XXX oder über `rate`
+    (Kurswährung je Einheit Kontowährung, z.B. USD/JPY bei GBP/JPY)."""
     if sym.quote == account_ccy:
         return amount_quote
     if sym.base == account_ccy:
         return amount_quote / price
-    raise ValueError(f"{sym.name}: Umrechnung nach {account_ccy} nicht unterstützt")
+    if rate > 0:
+        return amount_quote / rate
+    raise ValueError(f"{sym.name}: Umrechnungskurs nach {account_ccy} fehlt")
 
 
 def utc_day(ts: int) -> str:
@@ -116,6 +127,7 @@ class PaperBroker:
             last_mc=raw.get("last_mc", {}),
             peak_equity=raw.get("peak_equity", 0.0),
             late_skipped=raw.get("late_skipped", 0),
+            fx_rates=raw.get("fx_rates", {}),
         )
 
     def save(self) -> None:
@@ -156,13 +168,17 @@ class PaperBroker:
             self.state.equity_history = old[::2] + new
 
     # ---------------- Bewertung ----------------
+    def conv(self, amount_quote: float, price: float, sym: SymbolConfig, rate: float = 0.0) -> float:
+        """Betrag in Kontowährung, ohne `rate` zum letzten bekannten Umrechnungskurs."""
+        return to_account(amount_quote, price, sym, self.cfg.risk.account_currency,
+                          rate or self.state.fx_rates.get(sym.quote, 0.0))
+
     def unrealized(self, sym: SymbolConfig, price: float) -> float:
         pos = self.state.positions.get(sym.name)
         if not pos:
             return 0.0
         direction = 1 if pos.side == "long" else -1
-        return to_account((price - pos.entry) * pos.units * direction, price, sym,
-                          self.cfg.risk.account_currency)
+        return self.conv((price - pos.entry) * pos.units * direction, price, sym)
 
     def equity(self) -> float:
         eq = self.state.cash
@@ -175,10 +191,9 @@ class PaperBroker:
         self.state.last_prices[sym.name] = price
 
     # ---------------- Ausführung ----------------
-    def _fee(self, sym: SymbolConfig, units: float, price: float) -> float:
+    def _fee(self, sym: SymbolConfig, units: float, price: float, rate: float = 0.0) -> float:
         notional_quote = units * price
-        return to_account(notional_quote * sym.fee_pct / 100.0, price, sym,
-                          self.cfg.risk.account_currency)
+        return self.conv(notional_quote * sym.fee_pct / 100.0, price, sym, rate)
 
     def _slip(self, price: float, side: str, opening: bool) -> float:
         s = self.cfg.risk.slippage_pct / 100.0
@@ -192,9 +207,10 @@ class PaperBroker:
             raise RuntimeError(f"{sym.name}: Position bereits offen")
         fill = self._slip(price, side, opening=True)
         self.state.cash -= self._fee(sym, units, fill)
-        risk = to_account(abs(fill - stop) * units, stop, sym, self.cfg.risk.account_currency)
+        risk = self.conv(abs(fill - stop) * units, stop, sym)
+        rate = self.state.fx_rates.get(sym.quote, 0.0) if needs_rate(sym, self.cfg.risk.account_currency) else 0.0
         pos = Position(sym.name, side, units, fill, stop, take_profit, ts, 0, reason, ai_note, dict(mc or {}),
-                       round(risk, 6))
+                       round(risk, 6), rate)
         self.state.positions[sym.name] = pos
         self.mark(sym, price)
         return pos
@@ -204,14 +220,12 @@ class PaperBroker:
         pos = self.state.positions.pop(sym.name)
         fill = price if already_slipped else self._slip(price, pos.side, opening=False)
         direction = 1 if pos.side == "long" else -1
-        gross = to_account((fill - pos.entry) * pos.units * direction, fill, sym,
-                           self.cfg.risk.account_currency)
-        entry_fee = self._fee(sym, pos.units, pos.entry)
+        gross = self.conv((fill - pos.entry) * pos.units * direction, fill, sym)
+        entry_fee = self._fee(sym, pos.units, pos.entry, pos.entry_rate)
         exit_fee = self._fee(sym, pos.units, fill)
         self.state.cash += gross - exit_fee
-        ccy = self.cfg.risk.account_currency
-        turnover = (to_account(pos.units * pos.entry, pos.entry, sym, ccy)
-                    + to_account(pos.units * fill, fill, sym, ccy))
+        turnover = (self.conv(pos.units * pos.entry, pos.entry, sym, pos.entry_rate)
+                    + self.conv(pos.units * fill, fill, sym))
         t = Trade(sym.name, pos.side, pos.units, pos.entry, fill, pos.opened_ts, ts,
                   round(gross - exit_fee - entry_fee, 6), round(entry_fee + exit_fee, 6),
                   exit_reason, pos.reason, pos.ai_note, round(gross, 6), round(turnover, 4),

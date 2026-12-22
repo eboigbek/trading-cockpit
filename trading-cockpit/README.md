@@ -1,4 +1,6 @@
-# Trading-Cockpit: Paper-Trading-Bot für Devisen (EUR/USD, GBP/USD)
+# Trading-Cockpit: Paper-Trading-Bot für Devisen (EUR/USD, GBP/USD, GBP/JPY)
+
+> **Zweites Konto seit 22.12.2026: Index-ETFs.** `agent/index_konto.py` führt ein eigenes Spielgeld-Konto mit 10.000 USD, getrennt vom Devisen-Konto und vom Echtgeld-Tor. Kauf zur nächsten Eröffnung, wenn der Schlusskurs über dem 200-Tage-Schnitt und der RSI2 unter 10 liegt. Verkauf nach dem ersten Schluss über dem 5-Tage-Schnitt, spätestens nach 10 Handelstagen. Je ETF höchstens ein Achtel des Kontos, 0,05 % Kosten je Seite. Nach 100 Trades mit Profit-Faktor unter 1,0 kauft es nichts mehr. Not-Aus und Zurücksetzen gelten für beide Konten. Stand: `data/index_konto.json`.
 
 **Cockpit:** https://eboigbek.github.io/trading-cockpit/
 
@@ -21,7 +23,8 @@ Die alte EMA-Crossover-Strategie auf 15-Minuten-Kerzen hatte im Spielgeld-Lauf k
 Stand 15.11.2026: Der Strategie-Test auf echten Kursen hat keine Variante bestanden. Auf 1-Stunden- und 15-Minuten-Kerzen verlieren alle. Auf Tageskerzen (10 Jahre) lag als einzige Familie der „Rücksetzer im Trend“ in beiden Testhälften im Plus, aber nicht deutlich genug, um Zufall auszuschließen. Der Bot läuft deshalb mit dieser Variante auf Tageskerzen nur als Beobachtung (etwa 10 Trades im Jahr); Echtgeld bleibt gesperrt.
 
 Jetzt:
-- **Märkte:** nur EUR/USD und GBP/USD (BTC und USD/JPY lassen sich per `config.json` wieder aufnehmen).
+- **Märkte:** EUR/USD, GBP/USD und seit 22.12.2026 GBP/JPY (BTC und USD/JPY lassen sich per `config.json` wieder aufnehmen). GBP/JPY ist auf Kevins Entscheidung dabei, obwohl der Rücktest leicht verliert (196 Trades seit 2004, Profit-Faktor 0,88). Kraken führt das Paar nicht, die Kurse kommen von Yahoo; Ergebnisse werden über USD/JPY in Dollar umgerechnet.
+- **Yahoo-Tageskurse bei Devisen:** Der Tagesschluss von Yahoo ist dort praktisch der Kurs vom Tagesbeginn. Der Bot rechnet seine Tageskerzen deshalb aus Stundenkursen. Der Strategie-Test vom 15.11.2026 lief noch mit den verzerrten Schlusskursen und ist für Tageskerzen nicht mehr gültig, bis er neu gelaufen ist.
 - **Strategie** wählbar in `config.json` → `strategy.name`: `breakout` (Ausbruch über das N-Kerzen-Hoch/-Tief in Trendrichtung), `pullback` (Rücksetzer im Trend, RSI3) oder `ema_cross` (alt). Optional nur Einstiege zwischen `session_start_utc` und `session_end_utc`.
 - **Kosten-Filter:** Ein Signal wird ausgelassen, wenn Gebühren und Slippage für Ein- und Ausstieg mehr als 0,25 R kosten würden (`risk.max_cost_r`).
 - **Strategie-Test:** Workflow *Strategie-Test* (von Hand starten) spielt alle Kandidaten auf ~10 Jahren Tageskerzen, ~2 Jahren 1-h-Kerzen und 60 Tagen 15-min-Kerzen durch, mit denselben Schutzregeln wie der Bot. Ausgewählt wird nur auf den ersten 60 % („Lernen“), bewertet auf den letzten 40 % („Prüfen“). Bericht: `trading-cockpit/data/strategie_test.md` im Zweig `data` und in der Zusammenfassung des Laufs.
@@ -33,8 +36,9 @@ Vor jedem Einstieg prüft der Bot zusätzlich (Stand und nächster Termin stehen
 - **Handelszeiten:** Der Devisenmarkt ist von Freitag 22:00 bis Sonntag 22:00 UTC geschlossen. In dieser Zeit und in den letzten 3 Stunden davor wird nicht eingestiegen; offene Positionen werden vor dem Wochenende geschlossen. Bei Tageskerzen werden nur Samstags- und Sonntagskerzen übersprungen. Einstellungen: `hours` in `config.json`.
 - **Sperrzeiten um Termine:** Von 30 Minuten vor bis 60 Minuten nach einem Termin aus `kalender.json` (Zinsentscheide, Arbeitsmarkt, Inflation) kein Einstieg. Die Liste kommt von Trado und muss nachgepflegt werden; sind keine Termine mehr eingetragen, zeigt das Cockpit das an. Einstellungen: `news`.
 - **Zu späte Läufe:** GitHub startet geplante Läufe unpünktlich (werktags etwa stündlich, am Wochenende seltener). Kommt ein Lauf mehr als 20 Minuten nach Kerzenschluss (bei Tageskerzen: 10 % der Kerzenlänge), wird ein Signal nur protokolliert, nicht ausgeführt – der Schlusskurs wäre am echten Markt nicht mehr zu bekommen. `risk.max_signal_age_min`.
+- **Nachzügler-Einstieg (nur Tageskerzen):** Kam der Lauf zu spät, steigt der Bot zum aktuellen Kurs ein, wenn der sich seit Kerzenschluss höchstens 0,5 ATR bewegt hat und der Markt offen ist. Stop und Ziel behalten ihren Abstand. Sonst wird das Signal wie bisher nur protokolliert. `risk.late_entry_max_atr` (0 = aus).
 - **Kurslücken:** Eröffnet eine Kerze schon jenseits des Stops, zählt der schlechtere Eröffnungskurs, nicht der Stop.
-- **Klumpenrisiko:** EUR/USD und GBP/USD laufen meist gleich. Höchstens eine Position in dieselbe Dollar-Richtung. `risk.max_same_direction`.
+- **Klumpenrisiko:** EUR/USD und GBP/USD laufen meist gleich, GBP/USD und GBP/JPY teilen sich das Pfund. Höchstens eine Position, die auf dieselbe Richtung einer Währung setzt. `risk.max_same_direction`.
 - **Kontobremse:** Fällt das Konto 10 % unter seinen Höchststand, eröffnet der Bot nichts mehr, bis das Konto über *Steuerung* zurückgesetzt wird. `risk.max_total_drawdown_pct`.
 
 Jeder Trade wird außerdem in **R** gemessen (1 R = der riskierte Betrag). Cockpit und Echtgeld-Tor rechnen den Zufallstest auf diesen R-Werten, damit die Kontogröße das Ergebnis nicht verzerrt.
@@ -61,7 +65,7 @@ Alle Werte stehen in `agent/config.py` (Abschnitte `GateConfig` und `LiveConfig`
 
 ## Lokal ausführen (optional)
 
-Ein Trading-Agent, der EUR/USD und GBP/USD rund um die Uhr beobachtet, nach festen Regeln Trades eröffnet und schließt und jedes Signal vor der Ausführung von Claude gegenprüfen lässt. **Er handelt ausschließlich mit Spielgeld (Paper-Trading).** Es wird kein Konto benötigt, keine echte Order gesendet und kein echtes Geld bewegt.
+Ein Trading-Agent, der EUR/USD, GBP/USD und GBP/JPY rund um die Uhr beobachtet, nach festen Regeln Trades eröffnet und schließt und jedes Signal vor der Ausführung von Claude gegenprüfen lässt. **Er handelt ausschließlich mit Spielgeld (Paper-Trading).** Es wird kein Konto benötigt, keine echte Order gesendet und kein echtes Geld bewegt.
 
 > Kein Finanzrat. Die eingebaute Strategie ist ein transparenter Lern- und Teststand, kein Gewinnversprechen. Die allermeisten Daytrader verlieren Geld, vor allem wegen Gebühren und Spreads.
 

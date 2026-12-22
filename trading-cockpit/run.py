@@ -12,16 +12,20 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
+import time
 from datetime import datetime, timezone
 
-from agent import vault
+from agent import export, vault
 from agent.ai_reviewer import AIReviewer
 from agent.backtest import run_backtest, write_report
-from agent.broker import PaperBroker
-from agent.config import load_config
+from agent.broker import PaperBroker, needs_rate
+from agent.config import CONVERSION, load_config
 from agent.data import fetch_candles, load_csv, synthetic_series
+from agent.control import load_control
+from agent.index_konto import IndexKonto
 from agent.live import LiveAgent, setup_logging
 
 
@@ -30,8 +34,22 @@ def cmd_live(cfg, args):
         cfg.ai.enabled = False
     setup_logging(cfg)
     LiveAgent(cfg).run(max_cycles=1 if args.once else None)
+    if args.once:
+        run_index_konto(cfg)
     if vault.active():
         print("Lauf beendet. Tresor-Modus aktiv: Kontodaten verschlüsselt, Details nur im Cockpit.")
+
+
+def run_index_konto(cfg):
+    """Zweites Spielgeld-Konto (Index-ETFs). Ein Fehler hier darf den Devisen-Bot nicht stören."""
+    try:
+        konto = IndexKonto()
+        konto.run(int(time.time()), stop=load_control(cfg.control_file).stop)
+        data, summary = export.read(cfg.cockpit_file), konto.summary()
+        if data and summary and data.get("index_account") != summary:
+            export.write(cfg.cockpit_file, {**data, "index_account": summary})
+    except Exception:
+        logging.getLogger("agent.index").exception("Index-Konto: Durchlauf fehlgeschlagen")
 
 
 def cmd_demo(cfg, args):
@@ -49,14 +67,16 @@ def cmd_demo(cfg, args):
 
 def cmd_backtest(cfg, args):
     data = {}
+    conv = [CONVERSION[c] for c in {s.quote for s in cfg.symbols if needs_rate(s, cfg.risk.account_currency)}]
     if args.synthetic:
-        data = {s.name: synthetic_series(s.name, args.bars, cfg.interval_min, seed=args.seed) for s in cfg.symbols}
+        data = {s.name: synthetic_series(s.name, args.bars, cfg.interval_min, seed=args.seed)
+                for s in cfg.symbols + conv}
     elif args.csv:
         sym = cfg.symbols[0]
         cfg.symbols = [sym]
         data = {sym.name: load_csv(args.csv)}
     else:
-        for s in cfg.symbols:
+        for s in cfg.symbols + conv:
             try:
                 data[s.name] = fetch_candles(s, cfg.interval_min, cfg.data_source)
                 print(f"{s.name}: {len(data[s.name])} Kerzen geladen")

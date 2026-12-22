@@ -82,6 +82,15 @@
       "yahoo": "GBPUSD=X",
       "fee_pct": 0.008,
       "max_leverage": 10.0
+    },
+    {
+      "name": "GBP/JPY",
+      "base": "GBP",
+      "quote": "JPY",
+      "kraken": "",
+      "yahoo": "GBPJPY=X",
+      "fee_pct": 0.012,
+      "max_leverage": 10.0
     }
   ],
   "hours": {

@@ -186,6 +186,8 @@ footer{margin-top:28px;font-size:12.5px;color:var(--muted);text-align:center;lin
       <div class="grid" id="positions"></div>
     </div>
 
+    <div class="section card" id="index" hidden></div>
+
     <div class="section card" id="tm"></div>
 
     <div class="section card" id="guards"></div>
@@ -432,7 +434,7 @@ footer{margin-top:28px;font-size:12.5px;color:var(--muted);text-align:center;lin
         <dt>Nächster Termin</dt><dd>${ne ? `${esc(ne.name)} · ${dt(ne.ts)}` : "keiner eingetragen – Kalender nachpflegen"}</dd>
         <dt>Kontobremse</dt>${ok(g.brake_pct > 0, g.brake_active ? `<span class="neg">ausgelöst · keine neuen Trades</span>` : `bei ${NF(0).format(g.brake_pct)} % unter Höchststand · jetzt ${NF(1).format(g.drawdown_now_pct)} %`)}
         <dt>Zu späte Läufe</dt><dd>${g.late_skipped} Signale ausgelassen (Grenze ${g.max_signal_age_min} min)</dd>
-        <dt>Gleiche Dollar-Richtung</dt>${ok(g.max_same_direction > 0, `höchstens ${g.max_same_direction} Position`)}
+        <dt>Gleiche Währungsrichtung</dt>${ok(g.max_same_direction > 0, `höchstens ${g.max_same_direction} Position`)}
       </dl>
       ${s ? `<h2 style="margin-top:20px">Kennzahlen in R</h2>
       <dl class="limits num">
@@ -541,10 +543,47 @@ footer{margin-top:28px;font-size:12.5px;color:var(--muted);text-align:center;lin
         <td>${esc(reasonDe[t.reason] || t.reason)}</td></tr>`).join("")}</tbody></table>`;
   }
 
+  // Zweites Spielgeld-Konto: Index-ETFs (agent/index_konto.py)
+  function renderIndex(d) {
+    const a = d.index_account, el = $("index");
+    el.hidden = !a;
+    if (!a) return;
+    const n2 = (v) => NF(2).format(v), day = (s) => s.split("-").reverse().join(".");
+    const name = (s) => `<b>${esc(s)}</b> <span class="muted">${esc(a.names[s] || "")}</span>`;
+    const st = [
+      ["Kontostand", money(a.equity)],
+      ["Ergebnis", `<span class="${cls(a.pnl)}">${money(a.pnl, "USD", true)} (${pct(a.pnl_pct)})</span>`],
+      ["Trades", a.trades],
+      ["Trefferquote", a.win_rate == null ? "–" : pct(a.win_rate, 1, false)],
+      ["Profit-Faktor", a.profit_factor == null ? "–" : n2(a.profit_factor)],
+      ["Größter Rückgang", pct(a.max_drawdown_pct, 1, false)],
+      ["Verpasste Käufe", a.late_skipped],
+      ["Läuft seit", dt(a.started)],
+    ];
+    const pos = a.positions.length ? `<div class="tbl-wrap"><table class="num"><thead><tr><th>ETF</th><th>Gekauft</th>
+      <th class="r">Einstieg</th><th class="r">Kurs</th><th class="r">Ergebnis</th></tr></thead><tbody>${a.positions.map((p) =>
+      `<tr><td>${name(p.symbol)}</td><td>${day(p.day)}</td><td class="r">${n2(p.entry)}</td><td class="r">${n2(p.price)}</td>
+      <td class="r ${cls(p.unrealized)}">${money(p.unrealized, "USD", true)}</td></tr>`).join("")}</tbody></table></div>`
+      : `<div class="empty">Gerade keine Position offen.</div>`;
+    const ord = a.orders.length ? `<p class="small">Zur nächsten Eröffnung: ${a.orders.map((o) =>
+      `${o.side === "buy" ? "Kauf" : "Verkauf"} ${esc(o.symbol)} (${esc(o.reason)})`).join(", ")}</p>` : "";
+    const tr = a.last_trades.length ? `<h2 style="margin-top:20px">Letzte Trades</h2><div class="tbl-wrap"><table class="num"><thead><tr>
+      <th>Verkauft</th><th>ETF</th><th class="r">Einstieg</th><th class="r">Ausstieg</th><th class="r">Ergebnis</th><th>Grund</th></tr></thead><tbody>
+      ${a.last_trades.map((t) => `<tr><td>${day(t.closed)}</td><td>${name(t.symbol)}</td><td class="r">${n2(t.entry)}</td><td class="r">${n2(t.exit)}</td>
+      <td class="r ${cls(t.pnl)}"><b>${money(t.pnl, "USD", true)}</b> (${pct(t.pnl_pct)})</td><td>${esc(t.reason)}</td></tr>`).join("")}</tbody></table></div>` : "";
+    el.innerHTML = `<h2>Index-Konto (zweites Spielgeld-Konto)</h2>
+      <p class="small t2" style="margin-top:0">Kauft kurze Rücksetzer bei acht Index-ETFs im Aufwärtstrend. Getrennt vom Devisen-Konto oben und vom Echtgeld-Tor.</p>
+      ${a.halted ? `<div class="banner warn"><span><b>Abbruch-Regel ausgelöst.</b> Nach 100 Trades unter Profit-Faktor 1,0, deshalb keine neuen Käufe.</span></div>` : ""}
+      ${a.errors.length ? `<div class="banner warn"><span>Keine aktuellen Kurse für ${a.errors.map(esc).join(", ")}.</span></div>` : ""}
+      <div class="stats" style="margin-bottom:14px">${st.map(([k, v]) => `<div class="stat"><span>${k}</span><b class="num">${v}</b></div>`).join("")}</div>
+      ${pos}${ord}${tr}
+      <p class="small muted">Stand ${dt(a.updated)} · Kurse vom letzten fertigen Handelstag</p>`;
+  }
+
   function render(d) {
     $("app").classList.remove("skeleton");
     $("app").style.display = "";
-    renderHeader(d); renderAccount(d); renderMarkets(d); renderPositions(d);
+    renderHeader(d); renderAccount(d); renderMarkets(d); renderPositions(d); renderIndex(d);
     renderTimeMachine(d); renderGuards(d); renderGate(d); renderFees(d); renderEvents(d); renderControl(d); renderTrades(d);
     $("src").innerHTML = REPO_URL ? `Daten: <a href="${REPO_URL}" target="_blank" rel="noopener">${esc(repo.owner)}/${esc(repo.name)}</a> · aktualisiert sich jede Minute` : "";
   }
