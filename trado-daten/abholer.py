@@ -178,6 +178,23 @@ def notkurs_aus_info(info: Dict) -> Dict:
     }
 
 
+def ergaenze_letzten_kurs(reihe: List[Tuple[str, float]], info: Dict) -> Tuple[List[Tuple[str, float]], bool]:
+    """Haengt den letzten Kurs aus den Yahoo-Angaben an, wenn die Kursreihe aelter ist.
+
+    Spaet in der Nacht fehlt in der Reihe deutscher Werte oft der letzte Handelstag.
+    """
+    def roh(w):
+        return zahl(w.get("raw") if isinstance(w, dict) else w)
+
+    zeit, kurs = roh(info.get("regularMarketTime")), roh(info.get("regularMarketPrice"))
+    if not reihe or not zeit or not kurs or kurs <= 0:
+        return reihe, False
+    tag = datetime.fromtimestamp(int(zeit), timezone.utc).strftime("%Y-%m-%d")
+    if tag <= reihe[-1][0]:
+        return reihe, False
+    return reihe + [(tag, kurs)], True
+
+
 def fmt(v, einheit="", stellen=1) -> str:
     if v is None or v == "":
         return "–"
@@ -276,27 +293,35 @@ def bearbeite(eintrag: Dict, mit_kennzahlen: bool, status: Dict) -> Dict:
     aus = dict(eintrag)
     sym, protokoll = eintrag["yahoo"], {}
     aus["kurs"] = {}
+    reihe = []
     for name, schluessel, holer in KURSQUELLEN:
         try:
-            kurs = kurs_kennzahlen(globals()[holer](eintrag[schluessel]))
+            reihe = globals()[holer](eintrag[schluessel])
+            kurs = kurs_kennzahlen(reihe)
             if not kurs:
                 raise RuntimeError("zu wenige Kurse")
             aus["kurs"], aus["kursquelle"] = kurs, name
             protokoll["kurse"] = f"ok ({name})"
             break
         except Exception as e:  # noqa: BLE001 - naechste Quelle versuchen
+            reihe = []
             protokoll[f"kurse_fehler_{name}"] = f"{type(e).__name__}: {str(e)[:160]}"
     info = {}
-    if mit_kennzahlen or not aus["kurs"]:
-        for versuch in range(2):
-            try:
-                info, termin = hole_angaben(sym)
-                if mit_kennzahlen:
-                    aus["naechste_zahlen"] = termin
-                break
-            except Exception as e:  # noqa: BLE001
-                protokoll["angaben_fehler"] = f"{type(e).__name__}: {str(e)[:160]}"
-                time.sleep(3)
+    for versuch in range(2):
+        try:
+            info, termin = hole_angaben(sym)
+            if mit_kennzahlen:
+                aus["naechste_zahlen"] = termin
+            break
+        except Exception as e:  # noqa: BLE001
+            protokoll["angaben_fehler"] = f"{type(e).__name__}: {str(e)[:160]}"
+            time.sleep(3)
+    if aus["kurs"]:
+        reihe, ergaenzt = ergaenze_letzten_kurs(reihe, info)
+        if ergaenzt:
+            aus["kurs"] = kurs_kennzahlen(reihe)
+            aus["kursquelle"] += " + Angaben"
+            protokoll["kurse"] += ", letzter Tag aus Angaben"
     if mit_kennzahlen:
         aus["kennzahlen"] = kennzahlen_aus_info(info)
         aus.setdefault("naechste_zahlen", None)
@@ -320,15 +345,17 @@ def schreibe_verlauf(daten: Dict) -> None:
     if os.path.exists(pfad):
         with open(pfad, newline="", encoding="utf-8") as f:
             alt = [z for z in csv.DictReader(f)]
-    schon = {(z["datum"], z["symbol"]) for z in alt}
+    zeilen = {(z["datum"], z["symbol"]): z for z in alt}
     for w in daten["werte"] + daten["maerkte"]:
         k, f = w.get("kurs", {}), w.get("kennzahlen", {})
-        if not k.get("datum") or (k["datum"], w["yahoo"]) in schon:
+        if not k.get("datum"):
             continue
-        alt.append({"datum": k["datum"], "symbol": w["yahoo"], "schluss": k.get("schluss"),
-                    "kgv": f.get("kgv", ""), "kgv_erwartet": f.get("kgv_erwartet", ""),
-                    "kursziel_schnitt": f.get("kursziel_schnitt", "")})
-    alt.sort(key=lambda z: (z["datum"], z["symbol"]))
+        # Ein spaeterer Lauf am selben Tag ersetzt die Zeile: so bleibt am Ende der Schlusskurs stehen.
+        zeilen[(k["datum"], w["yahoo"])] = {
+            "datum": k["datum"], "symbol": w["yahoo"], "schluss": k.get("schluss"),
+            "kgv": f.get("kgv", ""), "kgv_erwartet": f.get("kgv_erwartet", ""),
+            "kursziel_schnitt": f.get("kursziel_schnitt", "")}
+    alt = sorted(zeilen.values(), key=lambda z: (z["datum"], z["symbol"]))
     with open(pfad, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=kopf)
         w.writeheader()

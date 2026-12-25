@@ -67,6 +67,20 @@ class Umformen(unittest.TestCase):
         paare = [(datetime(2026, 11, 12), 10.0), (datetime(2026, 11, 13), float("nan")), (datetime(2026, 11, 16), 12)]
         self.assertEqual(A.paare_zu_reihe(paare), [("2026-11-12", 10.0), ("2026-11-16", 12.0)])
 
+    def test_letzter_kurs_wird_ergaenzt(self):
+        r = [("2026-11-16", 10.0), ("2026-11-17", 11.0)]
+        neu, ergaenzt = A.ergaenze_letzten_kurs(r, {"regularMarketTime": 1795019700, "regularMarketPrice": 12.5})
+        self.assertTrue(ergaenzt)
+        self.assertEqual(neu[-1], ("2026-11-18", 12.5))
+        self.assertEqual(len(r), 2)  # Eingabe bleibt unveraendert
+
+    def test_letzter_kurs_nur_wenn_neuer(self):
+        r = [("2026-11-17", 11.0), ("2026-11-18", 12.0)]
+        self.assertEqual(A.ergaenze_letzten_kurs(r, {"regularMarketTime": 1795019700, "regularMarketPrice": 12.5}), (r, False))
+        self.assertEqual(A.ergaenze_letzten_kurs(r, {"regularMarketPrice": 12.5}), (r, False))
+        self.assertEqual(A.ergaenze_letzten_kurs(r, {"regularMarketTime": 1895019700}), (r, False))
+        self.assertEqual(A.ergaenze_letzten_kurs([], {"regularMarketTime": 1895019700, "regularMarketPrice": 1.0}), ([], False))
+
     def test_notkurs_leer(self):
         self.assertEqual(A.notkurs_aus_info({"trailingPE": 5}), {})
 
@@ -105,6 +119,20 @@ class Ausgabe(unittest.TestCase):
                 A.AUSGABE = alt
         self.assertEqual(len(zeilen), 3)  # Kopf + 2 Werte mit Kurs, Leer AG fehlt
         self.assertTrue(zeilen[0].startswith("datum,symbol,schluss"))
+
+    def test_verlauf_spaeterer_lauf_ersetzt_den_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            alt, A.AUSGABE = A.AUSGABE, tmp
+            try:
+                d = self.daten()
+                A.schreibe_verlauf(d)
+                d["werte"][0]["kurs"]["schluss"] = 250.25
+                A.schreibe_verlauf(d)
+                zeilen = open(os.path.join(tmp, "verlauf.csv"), encoding="utf-8").read().strip().splitlines()
+            finally:
+                A.AUSGABE = alt
+        self.assertEqual(len(zeilen), 3)
+        self.assertTrue(any(z.split(",")[1:3] == ["TST.DE", "250.25"] for z in zeilen))
 
     def lauf(self, **ersatz):
         """Startet main() mit ersetzten Holern in einem leeren Ordner."""
@@ -147,6 +175,20 @@ class Ausgabe(unittest.TestCase):
         self.assertEqual(daten["werte"][0]["kennzahlen"], {"kgv": 11.0, "waehrung": "EUR"})
         self.assertEqual(daten["werte"][0]["naechste_zahlen"], "2027-01-01")
         self.assertNotIn("kennzahlen", daten["maerkte"][0])
+
+    def test_hauptlauf_ergaenzt_fehlenden_tag(self):
+        """Reihe endet am 27.06.2026, die Angaben kennen schon den 18.11.2026."""
+        info = {"trailingPE": 11.0, "regularMarketTime": 1795019700, "regularMarketPrice": 300.0}
+        code, status, daten = self.lauf(hole_kurse_yfinance=lambda sym: reihe(),
+                                        hole_angaben=lambda sym: (info, None))
+        self.assertEqual(code, 0)
+        self.assertEqual(status["ergebnis"], "ok")
+        for w in (daten["werte"][0], daten["maerkte"][0]):
+            self.assertEqual(w["kurs"]["datum"], "2026-11-18")
+            self.assertEqual(w["kurs"]["schluss"], 300.0)
+            self.assertEqual(w["kurs"]["handelstage"], 301)
+            self.assertEqual(w["kursquelle"], "yfinance + Angaben")
+        self.assertIn("letzter Tag aus Angaben", next(iter(status["einzeln"].values()))["kurse"])
 
     def test_hauptlauf_mit_ausweichquelle(self):
         code, status, daten = self.lauf(
